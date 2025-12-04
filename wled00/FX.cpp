@@ -590,10 +590,157 @@ static uint16_t running(uint32_t color1, uint32_t color2, bool theatre = false) 
  * Theatre-style crawling lights.
  * Inspired by the Adafruit examples.
  */
-uint16_t mode_theater_chase(void) {
-  return running(SEGCOLOR(0), SEGCOLOR(1), true);
+// uint16_t mode_theater_chase(void) {
+//   return running(SEGCOLOR(0), SEGCOLOR(1), true);
+// }
+static const char _data_FX_MODE_THEATER_CHASE[] PROGMEM = "Theater@Speed,Gap Sz,Length;!;!";
+
+// static const char _data_FX_MODE_2DHIPHOTIC[] PROGMEM = "Hiphotic@X scale,Y scale,,,Speed;!;!;2";
+
+
+// Anti-aliased Theater / Theater Rainbow (integer/fixed-point, triangular profile)
+// - Smooth motion using Q8.8 fixed point (1 LED = 256 units)
+// - Gap semantics: exactly X fully-off LEDs between blobs (from intensity, *10x*)
+// - Dot length (visual width) controlled by SEGMENT.custom1
+// - Brightness = triangular function of distance from moving center
+//   => every LED is always fading in or out, no flat "fully on" plateau.
+
+uint16_t mode_theater_chase(void)
+// Anti-aliased Theater / Theater Rainbow (integer/fixed-point, triangular profile)
+// - Smooth motion using Q8.8 fixed point (1 LED = 256 units)
+// - Gap semantics: exactly X fully-off LEDs between blobs (from intensity, *10x*)
+// - Dot length (visual width) controlled by SEGMENT.custom1, ~1..16 LEDs
+// - Brightness = triangular function of distance from moving center
+//   => every LED is always fading in or out, no flat "fully on" plateau.
+
+// uint16_t mode_theater_aa(void)
+{
+  // --- Map sliders to parameters ---
+
+  // 1) Period: head-to-head distance between blobs, in LEDs
+  //    Range: 1 .. 1024 (independent of segment length)
+  float intensityNorm = SEGMENT.intensity / 255.0f;      // 0..1
+  float period = 1.0f + intensityNorm * 1023.0f;         // 1..1024
+  if (period < 1.0f) period = 1.0f;                      // safety
+
+  // 2) Dot length (full width where brightness > 0), in LEDs
+  //    Use custom1 over full range 1..min(64, SEGLEN)
+  uint8_t c1 = SEGMENT.custom1;
+
+
+  float dotLength = 1.0f + c1/16; // 1..maxDotLength
+  float radius = dotLength * 0.5f;                       // half-length
+  if (radius < 0.25f) radius = 0.25f;                    // avoid too narrow
+
+  // 3) Speed: LEDs per frame
+  float speedNorm = SEGMENT.speed / 255.0f;              // 0..1
+  // Choose a usable range, tweak to taste:
+  float speed = 0.02f + speedNorm * 0.8f;                // ~0.02..0.82 LEDs / frame
+
+
+  // after computing radius and speed:
+float minRadius = 0.5f;
+float targetRadius = minRadius + speed * 1.0f;  // bigger radius at higher speeds
+if (radius < targetRadius) radius = targetRadius;
+
+  // --- Phase handling ---
+
+  // Store phase as 0..65535 mapped onto [0, period)
+  uint16_t phaseRaw = SEGENV.aux0;
+  float phase = (phaseRaw / 65535.0f) * period;          // in LEDs
+
+  // Advance phase
+  phase += speed;
+  // Wrap phase into [0, period)
+  if (phase >= period || phase < 0.0f) {
+    phase = fmodf(phase, period);
+    if (phase < 0.0f) phase += period;
+  }
+
+  // --- NEW: palette phase stored as 0..65535 over SEGLEN ---
+uint16_t palPhaseRaw = SEGENV.aux1;
+float palOffsetLed = 0.0f;
+if (SEGLEN > 0) {
+  palOffsetLed = (palPhaseRaw / 65535.0f) * (float)SEGLEN; // in LEDs along segment
 }
-static const char _data_FX_MODE_THEATER_CHASE[] PROGMEM = "Theater@!,Gap size;!,!;!";
+
+// drift palette at half the blob speed
+palOffsetLed += speed * 0.5f;
+
+// wrap within [0, SEGLEN)
+if (SEGLEN > 0) {
+  palOffsetLed = fmodf(palOffsetLed, (float)SEGLEN);
+  if (palOffsetLed < 0.0f) palOffsetLed += (float)SEGLEN;
+}
+
+  bool rainbow = true; //(SEGMENT.mode == FX_MODE_THEATER_RAINBOW);
+  uint32_t bgCol = SEGCOLOR(1);
+
+  // --- Per-pixel brightness ---
+
+  for (uint16_t i = 0; i < SEGLEN; i++) {
+    float x = (float)i; // LED position in LEDs
+
+    // Find nearest blob center to this x on an infinite line of centers spaced by "period"
+    // Centers are at: ..., phase - period, phase, phase + period, ...
+    // t = (x - phase) / period  -> nearest center index k = round(t)
+    float t = (x - phase) / period;
+    float k = roundf(t);
+    float center = k * period + phase;
+
+    float dist = fabsf(x - center); // distance in LEDs
+
+    // Triangular profile: brightness = max(0, 1 - dist/radius)
+    float brightness = 0.0f;
+    if (dist < radius) {
+      brightness = 1.0f - (dist / radius); // 1 at center, 0 at radius
+      // brightness = brightness * brightness; // gamma correction
+    }
+
+    uint8_t bri8 = (uint8_t)(brightness * 255.0f + 0.5f);
+
+    uint32_t dotColor;
+    // if (rainbow) {
+      // dotColor = SEGMENT.color_from_palette(i, true, PALETTE_SOLID_WRAP, 0);
+      // dotColor = SEGMENT.color_from_palette((uint16_t)fmodf(i + phase * 0.5f, SEGLEN),
+      //                        true,
+      //                        PALETTE_SOLID_WRAP,
+      //                        0);
+
+                               // palette coord: position along segment + drifting offset
+  float palPos = x + palOffsetLed;
+  if (palPos >= (float)SEGLEN) palPos -= (float)SEGLEN;
+
+  // let WLED map [0..SEGLEN) -> palette [0..255]
+   dotColor = SEGMENT.color_from_palette(
+      (uint16_t)palPos,
+      true,
+      PALETTE_SOLID_WRAP,
+      0);
+    // } else {
+    //   dotColor = SEGCOLOR(0);
+    // }
+
+    uint32_t c = color_blend(bgCol, dotColor, bri8);
+    SEGMENT.setPixelColor(i, c);
+  }
+
+  // Store phase back as 0..65535 mapped into [0, period)
+  uint16_t newPhaseRaw = (uint16_t)((phase / period) * 65535.0f + 0.5f);
+  SEGENV.aux0 = newPhaseRaw;
+
+
+// palette scroll phase back into aux1 (0..65535 over [0, SEGLEN))
+if (SEGLEN > 0) {
+  uint16_t newPalPhaseRaw = (uint16_t)((palOffsetLed / (float)SEGLEN) * 65535.0f + 0.5f);
+  SEGENV.aux1 = newPalPhaseRaw;
+}
+
+  return FRAMETIME;
+}
+
+
+
 
 
 /*
@@ -3222,8 +3369,53 @@ uint16_t mode_sinelon(void) {
 static const char _data_FX_MODE_SINELON[] PROGMEM = "Sinelon@!,Trail;!,!,!;!";
 
 
-uint16_t mode_sinelon_dual(void) {
-  return sinelon_base(true);
+uint16_t mode_sinelon_dual(void) 
+{
+  // Fade out previous frame’s pixels (same as stock sinelon)
+  SEGMENT.fade_out(SEGMENT.speed);
+
+  // Phase of the sine wave in time: 0..65535 for one full cycle
+  uint16_t phase     = beat16(SEGMENT.speed);
+  uint16_t lastPhase = SEGENV.aux0;  // stored phase from previous frame
+  uint8_t  cycleIdx  = (uint8_t)SEGENV.aux1; // current cycle index in pattern
+
+  // ---- Map intensity -> number of suppressed cycles ----
+  // 0  intensity -> 0 suppressed (every cycle visible)
+  // 255 intensity -> ~15 suppressed
+  const uint8_t visibleCycles    = 1;
+  uint8_t suppressedCycles       = (SEGMENT.intensity >> 4); // 0..15
+  uint8_t cycleSpan              = visibleCycles + suppressedCycles;
+  if (cycleSpan == 0) cycleSpan = 1;
+
+  // Detect sine wrap: when phase goes from high -> low, one cycle elapsed
+  if (phase < lastPhase) {
+    cycleIdx = (cycleIdx + 1) % cycleSpan;
+  }
+
+  SEGENV.aux0 = phase;
+  SEGENV.aux1 = cycleIdx;
+
+  // Only draw sinelon during the "visible" cycles
+  if (cycleIdx < visibleCycles) {
+    // Normal sinelon position along the segment
+    uint16_t pos = beatsin16(SEGMENT.speed, 0, SEGLEN - 1);
+
+    // Color selection: basic vs palette / rainbow variant
+    uint32_t col;
+    bool rainbow = (SEGMENT.mode == FX_MODE_SINELON_RAINBOW); // if you have this mode
+    if (rainbow) {
+      col = SEGMENT.color_from_palette(pos, true, PALETTE_SOLID_WRAP, 0);
+    } else {
+      col = SEGCOLOR(0);
+    }
+
+    SEGMENT.setPixelColor(pos, col);
+  } else {
+    // Suppressed cycles: no new "head" dot, just fading trail
+    // (SEGMENT.fade_out already ran at start of function)
+  }
+
+  return FRAMETIME;
 }
 static const char _data_FX_MODE_SINELON_DUAL[] PROGMEM = "Sinelon Dual@!,Trail;!,!,!;!";
 
